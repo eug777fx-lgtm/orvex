@@ -23,7 +23,7 @@
 
 import crypto from 'node:crypto'
 import { b64url, issueAuthToken, verifyAuthToken } from './_auth.js'
-import { generateSignedPdf } from './_signed-pdf.js'
+import { generateSignedPdf, renderProposalForClient } from './_signed-pdf.js'
 
 export { issueAuthToken }
 
@@ -144,6 +144,16 @@ async function createSchema(sql) {
     )`)
   await ddl(sql, `CREATE INDEX IF NOT EXISTS proposals_client_idx ON proposals(client_id)`)
   await ddl(sql, `ALTER TABLE proposals ADD COLUMN IF NOT EXISTS sign_box JSONB`)
+  await ddl(sql, `ALTER TABLE doc_settings ADD COLUMN IF NOT EXISTS signature JSONB DEFAULT '{}'::jsonb`)
+  // A package: one client link that holds several proposals, each signed on its own.
+  await ddl(sql, `
+    CREATE TABLE IF NOT EXISTS doc_packages (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      client_id UUID REFERENCES clients(id),
+      title TEXT NOT NULL,
+      proposal_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+      created_at TIMESTAMPTZ DEFAULT now()
+    )`)
   await ddl(sql, `
     CREATE TABLE IF NOT EXISTS invoices (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -284,6 +294,8 @@ async function getSettings(sql) {
     bank: s?.bank || {},
     numbering,
     email: { sender_name: 'Lithos Labs', ...(s?.email || {}) },
+    // Your own signature for the Lithos Labs side of proposals (admin only; never sent to client pages)
+    signature: s?.signature || {},
   }
 }
 
@@ -438,13 +450,33 @@ async function resolveToken(sql, token) {
   if (!t) return { error: 'not_found' }
   if (t.revoked) return { error: 'revoked' }
   if (t.expires_at && new Date(t.expires_at) < new Date()) return { error: 'expired' }
-  const table = t.parent_type === 'proposal' ? 'proposals' : 'invoices'
+  const table = { proposal: 'proposals', invoice: 'invoices', package: 'doc_packages' }[t.parent_type]
+  if (!table) return { error: 'not_found' }
   const parent = first(await sql.query(`SELECT * FROM ${table} WHERE id = $1`, [t.parent_id]))
   if (!parent) return { error: 'not_found' }
   const client = parent.client_id
     ? first(await sql.query(`SELECT * FROM clients WHERE id = $1`, [parent.client_id]))
     : null
   return { tokenRow: t, parent, client }
+}
+
+// The newest working link for a proposal, creating one if it has none (never revokes existing links).
+async function ensureProposalToken(sql, proposal) {
+  const t = first(
+    await sql.query(
+      `SELECT * FROM doc_access_tokens WHERE parent_type='proposal' AND parent_id=$1 AND revoked=false
+        AND (expires_at IS NULL OR expires_at > now()) ORDER BY created_at DESC LIMIT 1`,
+      [proposal.id],
+    ),
+  )
+  if (t) return t
+  return first(
+    await sql.query(
+      `INSERT INTO doc_access_tokens (token, parent_type, parent_id, client_id, expires_at)
+       VALUES ($1,'proposal',$2,$3,$4) RETURNING *`,
+      [newClientToken(), proposal.id, proposal.client_id, proposal.expires_at || null],
+    ),
+  )
 }
 
 async function recordView(sql, tokenRow, parent, req) {
@@ -456,15 +488,17 @@ async function recordView(sql, tokenRow, parent, req) {
       WHERE id = $1`,
     [tokenRow.id],
   )
-  const table = tokenRow.parent_type === 'proposal' ? 'proposals' : 'invoices'
-  await sql.query(
-    `UPDATE ${table}
-        SET viewed_at = now(),
-            status = CASE WHEN status = 'sent' THEN 'viewed' ELSE status END,
-            updated_at = now()
-      WHERE id = $1`,
-    [parent.id],
-  )
+  if (tokenRow.parent_type !== 'package') {
+    const table = tokenRow.parent_type === 'proposal' ? 'proposals' : 'invoices'
+    await sql.query(
+      `UPDATE ${table}
+          SET viewed_at = now(),
+              status = CASE WHEN status = 'sent' THEN 'viewed' ELSE status END,
+              updated_at = now()
+        WHERE id = $1`,
+      [parent.id],
+    )
+  }
   await audit(sql, `${tokenRow.parent_type}_viewed`, {
     parentType: tokenRow.parent_type,
     parentId: parent.id,
@@ -705,6 +739,7 @@ export async function docsHandler(req, res) {
       if (rateLimited(`view:${clientIp(req)}`, 60)) return res.status(429).json({ error: 'Too many requests' })
       const { error, tokenRow, parent, client } = await resolveToken(sql, token)
       if (error) return res.status(200).json({ success: false, state: error })
+      if (tokenRow.parent_type === 'package') return res.status(200).json({ success: false, state: 'not_found' })
       await recordView(sql, tokenRow, parent, req)
 
       const settings = await getSettings(sql)
@@ -760,7 +795,15 @@ export async function docsHandler(req, res) {
         ),
       )
       if (!f) return res.status(404).json({ error: 'File not found' })
-      const buf = Buffer.isBuffer(f.bytes) ? f.bytes : Buffer.from(f.bytes)
+      let buf = Buffer.isBuffer(f.bytes) ? f.bytes : Buffer.from(f.bytes)
+      // Before signing, the client sees the proposal with your Lithos Labs signature on it.
+      if (tokenRow.parent_type === 'proposal' && kind === 'original') {
+        try {
+          buf = await renderProposalForClient({ originalBytes: buf, proposal: parent, settings: await getSettings(sql) })
+        } catch (e) {
+          console.error('provider signature stamp failed:', e.message)
+        }
+      }
       res.setHeader('Content-Type', f.content_type || 'application/pdf')
       res.setHeader('Content-Disposition', `inline; filename="${(f.filename || 'document.pdf').replace(/"/g, '')}"`)
       res.setHeader('Cache-Control', 'private, no-store')
@@ -837,7 +880,13 @@ export async function docsHandler(req, res) {
       if (orig) {
         try {
           const bytes = Buffer.isBuffer(orig.bytes) ? orig.bytes : Buffer.from(orig.bytes)
-          const signedBytes = await generateSignedPdf({ originalBytes: bytes, proposal: parent, client, signature })
+          const signedBytes = await generateSignedPdf({
+            originalBytes: bytes,
+            proposal: parent,
+            client,
+            signature,
+            settings: await getSettings(sql),
+          })
           await storeFile(sql, {
             parentType: 'proposal',
             parentId: parent.id,
@@ -860,15 +909,17 @@ export async function docsHandler(req, res) {
       // 3) Notify admin (never blocks the signing result).
       const to = process.env.DOCS_NOTIFY_EMAIL
       if (to) {
+        const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
         await sendEmail(sql, {
           to,
-          subject: `Proposal Signed — ${client?.company_name || name}`,
+          subject: `Proposal signed: ${parent.number}, ${client?.company_name || name}`,
           html: emailShell(
-            'Proposal signed ✍️',
-            `<p><b style="color:#fff">${name}</b>${client ? ` (${client.company_name})` : ''} signed
-             <b style="color:#fff">${parent.number} — ${parent.title}</b>.</p>
-             <p>Amount: <b style="color:#fff">${parent.currency} ${Number(parent.amount).toLocaleString()}</b></p>
-             ${emailButton(`${baseUrl(req)}/payments-docs`, 'Open CRM')}`,
+            'Proposal signed',
+            `<p><b style="color:#fff">${esc(name)}</b>${client ? ` (${esc(client.company_name)})` : ''} signed
+             <b style="color:#fff">${esc(parent.number)}, ${esc(parent.title)}</b>.</p>
+             <p>Amount: <b style="color:#fff">${esc(parent.currency)} ${Number(parent.amount).toLocaleString()}</b></p>
+             <p>Next step: open the proposal in the CRM, click Create Invoice and send the invoice link.</p>
+             ${emailButton(`${baseUrl(req)}/payments-docs`, 'Open Proposals & invoices')}`,
           ),
         })
       }
@@ -973,6 +1024,47 @@ export async function docsHandler(req, res) {
       }
     }
 
+    // One link with several proposals: returns each proposal with its own signing token,
+    // so the page reuses docs_client_file and docs_client_sign per proposal.
+    if (action === 'docs_client_package_view') {
+      if (rateLimited(`view:${clientIp(req)}`, 60)) return res.status(429).json({ error: 'Too many requests' })
+      const { error, tokenRow, parent: pkg, client } = await resolveToken(sql, body.token || q.token)
+      if (error || tokenRow.parent_type !== 'package') {
+        return res.status(200).json({ success: false, state: error || 'not_found' })
+      }
+      await recordView(sql, tokenRow, pkg, req)
+      const ids = Array.isArray(pkg.proposal_ids) ? pkg.proposal_ids : []
+      const items = []
+      for (const id of ids) {
+        const p = first(await sql.query(`SELECT * FROM proposals WHERE id=$1`, [id]))
+        if (!p || p.status === 'cancelled') continue
+        const t = await ensureProposalToken(sql, p)
+        const sig = first(await sql.query(`SELECT signer_name, signed_at FROM doc_signatures WHERE proposal_id=$1`, [p.id]))
+        const files = rows(await sql.query(`SELECT kind FROM doc_files WHERE parent_type='proposal' AND parent_id=$1`, [p.id]))
+        // Opening the package counts as viewing each proposal in it.
+        await sql.query(
+          `UPDATE proposals SET viewed_at=now(), status = CASE WHEN status='sent' THEN 'viewed' ELSE status END, updated_at=now() WHERE id=$1`,
+          [p.id],
+        )
+        items.push({
+          ...clientPublicView('proposal', p, client),
+          token: t.token,
+          signature: sig || null,
+          has_original: files.some((f) => f.kind === 'original'),
+          has_signed: files.some((f) => f.kind === 'signed'),
+          expired: !!(p.expires_at && new Date(p.expires_at) < new Date() && p.status !== 'signed'),
+        })
+      }
+      const settings = await getSettings(sql)
+      return res.status(200).json({
+        success: true,
+        state: 'ok',
+        package: { title: pkg.title, client: client ? { company_name: client.company_name } : null },
+        proposals: items,
+        business: settings.business,
+      })
+    }
+
     // ========================= ADMIN ======================================
 
     const admin = requireAdmin(req)
@@ -1003,12 +1095,26 @@ export async function docsHandler(req, res) {
 
     if (action === 'docs_settings_save') {
       const { business, bank, numbering, email } = body
+      // Signature: { image (PNG data URL), name, title }. Validated so a bad save can't break signing.
+      let signature = null
+      if (body.signature && typeof body.signature === 'object') {
+        const img = String(body.signature.image || '')
+        if (img && (!/^data:image\/png;base64,/.test(img) || img.length > 400_000)) {
+          return res.status(400).json({ success: false, error: 'Signature must be a drawn PNG under 300 KB' })
+        }
+        signature = {
+          image: img || null,
+          name: String(body.signature.name || '').slice(0, 120),
+          title: String(body.signature.title || '').slice(0, 120),
+        }
+      }
       await sql.query(
         `UPDATE doc_settings
             SET business = COALESCE($1, business),
                 bank = COALESCE($2, bank),
                 numbering = COALESCE($3, numbering),
                 email = COALESCE($4, email),
+                signature = COALESCE($5, signature),
                 updated_at = now()
           WHERE id = 1`,
         [
@@ -1016,6 +1122,7 @@ export async function docsHandler(req, res) {
           bank ? JSON.stringify(bank) : null,
           numbering ? JSON.stringify(numbering) : null,
           email ? JSON.stringify(email) : null,
+          signature ? JSON.stringify(signature) : null,
         ],
       )
       await audit(sql, 'settings_updated', { actor })
@@ -1238,6 +1345,51 @@ export async function docsHandler(req, res) {
       return res.status(200).json({ success: true })
     }
 
+    // One client link for several proposals (e.g. a project proposal plus a marketing proposal).
+    if (action === 'docs_package_create') {
+      const ids = Array.isArray(body.proposal_ids) ? [...new Set(body.proposal_ids.map(String))] : []
+      if (ids.length < 1) return res.status(400).json({ success: false, error: 'Pick at least one proposal' })
+      const props = rows(await sql.query(`SELECT * FROM proposals WHERE id = ANY($1::uuid[])`, [ids]))
+      if (props.length !== ids.length) return res.status(400).json({ success: false, error: 'A proposal was not found' })
+      const clientIds = new Set(props.map((p) => p.client_id))
+      if (clientIds.size !== 1) return res.status(400).json({ success: false, error: 'All proposals must be for the same client' })
+      const clientId = props[0].client_id
+      const ordered = ids.map((id) => props.find((p) => p.id === id))
+      const title = String(body.title || '').trim().slice(0, 200) || ordered.map((p) => p.title).join(' and ')
+      const pkg = first(
+        await sql.query(`INSERT INTO doc_packages (client_id, title, proposal_ids) VALUES ($1,$2,$3) RETURNING *`, [
+          clientId,
+          title,
+          JSON.stringify(ordered.map((p) => p.id)),
+        ]),
+      )
+      for (const p of ordered) await ensureProposalToken(sql, p)
+      const t = first(
+        await sql.query(
+          `INSERT INTO doc_access_tokens (token, parent_type, parent_id, client_id) VALUES ($1,'package',$2,$3) RETURNING *`,
+          [newClientToken(), pkg.id, clientId],
+        ),
+      )
+      await audit(sql, 'package_created', { parentType: 'package', parentId: pkg.id, clientId, actor, meta: { proposals: ordered.map((p) => p.number) } })
+      return res.status(200).json({ success: true, package: pkg, url: `${baseUrl(req)}/client/package/${t.token}` })
+    }
+
+    if (action === 'docs_packages_list') {
+      const list = rows(
+        await sql.query(
+          `SELECT k.*, c.company_name,
+                  (SELECT token FROM doc_access_tokens t WHERE t.parent_type='package' AND t.parent_id=k.id AND t.revoked=false ORDER BY created_at DESC LIMIT 1) AS token,
+                  (SELECT view_count FROM doc_access_tokens t WHERE t.parent_type='package' AND t.parent_id=k.id AND t.revoked=false ORDER BY created_at DESC LIMIT 1) AS view_count
+             FROM doc_packages k LEFT JOIN clients c ON c.id = k.client_id
+            ORDER BY k.created_at DESC`,
+        ),
+      )
+      return res.status(200).json({
+        success: true,
+        packages: list.map((k) => ({ ...k, url: k.token ? `${baseUrl(req)}/client/package/${k.token}` : null })),
+      })
+    }
+
     if (action === 'docs_send') {
       // Marks proposal/invoice as sent + optionally emails the client the link.
       const { parent_type, parent_id, email_client } = body
@@ -1303,7 +1455,7 @@ export async function docsHandler(req, res) {
       if (!proposal || !signature || !orig) return res.status(400).json({ success: false, error: 'Missing proposal, signature or original PDF' })
       const client = proposal.client_id ? first(await sql.query(`SELECT * FROM clients WHERE id=$1`, [proposal.client_id])) : null
       const bytes = Buffer.isBuffer(orig.bytes) ? orig.bytes : Buffer.from(orig.bytes)
-      const signedBytes = await generateSignedPdf({ originalBytes: bytes, proposal, client, signature })
+      const signedBytes = await generateSignedPdf({ originalBytes: bytes, proposal, client, signature, settings: await getSettings(sql) })
       await sql.query(`DELETE FROM doc_files WHERE parent_type='proposal' AND parent_id=$1 AND kind='signed'`, [proposal.id])
       const f = await storeFile(sql, {
         parentType: 'proposal',

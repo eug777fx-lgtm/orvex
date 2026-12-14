@@ -1,12 +1,17 @@
-// Signed proposal PDF: stamps the client's name, signature and date into the
-// proposal's own signature box (when the proposal has one set), then appends a
-// signature certificate page as the audit record. Not a Vercel function.
+// Proposal PDFs: stamps the Lithos Labs countersignature (your saved signature)
+// and, once the client signs, the client's name, signature and date into the
+// proposal's own acceptance boxes, plus a signature certificate page as the
+// audit record. The stored original PDF is never changed. Not a Vercel function.
 //
 // proposal.sign_box (optional, PDF points from the bottom left of the page):
-//   { page: 5,                                   // 1 based page number
-//     name:      { x, y, size?, maxWidth? },      // text baseline
-//     signature: { x, y, w, h },                  // box the image is fitted into
-//     date:      { x, y, size? } }                // text baseline
+//   { page: 5,                                     // 1 based page number
+//     name:      { x, y, size?, maxWidth? },        // client: text baseline
+//     signature: { x, y, w, h },                    // client: image box
+//     date:      { x, y, size? },                   // client: text baseline
+//     provider:  { name: {...}, signature: {...}, date: {...} } }  // Lithos Labs side
+//
+// settings.signature (saved in Proposals & invoices, Settings):
+//   { image: 'data:image/png;base64,...', name: 'Eugene A. Muyden', title: 'Founder' }
 
 // Standard PDF fonts only cover Windows-1252. Swap anything else for a close
 // character so a name with an unusual symbol can never break the signed PDF.
@@ -30,7 +35,7 @@ export function pdfSafe(input) {
     .trim()
 }
 
-const dateLong = (d) =>
+export const dateLong = (d) =>
   new Date(d || Date.now()).toLocaleDateString('en-GB', {
     day: 'numeric',
     month: 'long',
@@ -38,72 +43,115 @@ const dateLong = (d) =>
     timeZone: 'America/Aruba',
   })
 
+const parseBox = (box) => {
+  if (typeof box === 'string') {
+    try {
+      return JSON.parse(box)
+    } catch {
+      return null
+    }
+  }
+  return box && typeof box === 'object' ? box : null
+}
+
 async function embedSignature(pdf, dataUrl) {
   const m = String(dataUrl || '').match(/^data:image\/(png|jpeg|jpg);base64,(.*)$/)
   if (!m) return null
-  const bytes = Buffer.from(m[2], 'base64')
-  return m[1] === 'png' ? pdf.embedPng(bytes) : pdf.embedJpg(bytes)
+  try {
+    const bytes = Buffer.from(m[2], 'base64')
+    return m[1] === 'png' ? await pdf.embedPng(bytes) : await pdf.embedJpg(bytes)
+  } catch (e) {
+    console.error('embed signature image failed:', e.message)
+    return null
+  }
 }
 
-export async function generateSignedPdf({ originalBytes, proposal, client, signature }) {
+// Draw a name, a signature image and a date into one column of the acceptance section.
+function stampColumn(page, slot, { text, image, date, font, ink }) {
+  if (!slot) return false
+  if (slot.name && text) {
+    const size = Number(slot.name.size) || 10
+    const maxW = Number(slot.name.maxWidth) || 220
+    let txt = pdfSafe(text)
+    while (txt.length > 3 && font.widthOfTextAtSize(txt, size) > maxW) txt = txt.slice(0, -1)
+    page.drawText(txt, { x: Number(slot.name.x), y: Number(slot.name.y), size, font, color: ink })
+  }
+  if (slot.signature && image) {
+    const dims = image.scaleToFit(Number(slot.signature.w) || 200, Number(slot.signature.h) || 36)
+    page.drawImage(image, { x: Number(slot.signature.x), y: Number(slot.signature.y), width: dims.width, height: dims.height })
+  }
+  if (slot.date && date) {
+    page.drawText(date, { x: Number(slot.date.x), y: Number(slot.date.y), size: Number(slot.date.size) || 10, font, color: ink })
+  }
+  return true
+}
+
+async function openPdf(originalBytes) {
   const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib')
   const pdf = await PDFDocument.load(originalBytes, { ignoreEncryption: true })
-  const font = await pdf.embedFont(StandardFonts.Helvetica)
-  const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold)
+  return {
+    pdf,
+    rgb,
+    font: await pdf.embedFont(StandardFonts.Helvetica),
+    fontBold: await pdf.embedFont(StandardFonts.HelveticaBold),
+  }
+}
+
+// The Lithos Labs side: your saved signature, name and title, dated the day the proposal was made.
+async function stampProvider({ pdf, font, ink }, proposal, settings) {
+  const box = parseBox(proposal.sign_box)
+  const sig = settings?.signature || {}
+  if (!box?.provider || !sig.image) return false
+  const pages = pdf.getPages()
+  const n = Number(box.provider.page || box.page)
+  if (!(n >= 1 && n <= pages.length)) return false
+  const image = await embedSignature(pdf, sig.image)
+  const who = [sig.name, sig.title].filter(Boolean).join(', ')
+  return stampColumn(pages[n - 1], box.provider, {
+    text: who,
+    image,
+    date: dateLong(proposal.created_at),
+    font,
+    ink,
+  })
+}
+
+// What the client sees before signing: the original with your countersignature on it.
+export async function renderProposalForClient({ originalBytes, proposal, settings }) {
+  const box = parseBox(proposal.sign_box)
+  if (!box?.provider || !settings?.signature?.image) return originalBytes
+  const doc = await openPdf(originalBytes)
+  const ink = doc.rgb(0.07, 0.07, 0.07)
+  const done = await stampProvider({ ...doc, ink }, proposal, settings)
+  return done ? Buffer.from(await doc.pdf.save()) : originalBytes
+}
+
+export async function generateSignedPdf({ originalBytes, proposal, client, signature, settings }) {
+  const doc = await openPdf(originalBytes)
+  const { pdf, font, fontBold, rgb } = doc
   const ink = rgb(0.07, 0.07, 0.07)
   const gray = rgb(0.4, 0.4, 0.4)
 
-  let sigImg = null
-  try {
-    sigImg = await embedSignature(pdf, signature.signature_image)
-  } catch (e) {
-    console.error('embed signature image failed:', e.message)
-  }
+  await stampProvider({ pdf, font, ink }, proposal, settings)
 
+  const sigImg = await embedSignature(pdf, signature.signature_image)
   const signerLine = pdfSafe(
     `${signature.signer_name}${signature.signer_company ? `, ${signature.signer_company}` : ''}`,
   )
   const signedDate = dateLong(signature.signed_at)
 
   // 1) In place: the client's signature box on the proposal itself.
-  let box = proposal.sign_box
-  if (typeof box === 'string') {
-    try {
-      box = JSON.parse(box)
-    } catch {
-      box = null
-    }
-  }
+  const box = parseBox(proposal.sign_box)
   let stampedInPlace = false
   const pages = pdf.getPages()
   if (box && Number(box.page) >= 1 && Number(box.page) <= pages.length) {
-    const p = pages[Number(box.page) - 1]
-    if (box.name) {
-      const size = Number(box.name.size) || 10
-      let txt = signerLine
-      const maxW = Number(box.name.maxWidth) || 220
-      while (txt.length > 3 && font.widthOfTextAtSize(txt, size) > maxW) txt = txt.slice(0, -1)
-      p.drawText(txt, { x: Number(box.name.x), y: Number(box.name.y), size, font, color: ink })
-    }
-    if (box.signature && sigImg) {
-      const dims = sigImg.scaleToFit(Number(box.signature.w) || 200, Number(box.signature.h) || 36)
-      p.drawImage(sigImg, {
-        x: Number(box.signature.x),
-        y: Number(box.signature.y),
-        width: dims.width,
-        height: dims.height,
-      })
-    }
-    if (box.date) {
-      p.drawText(signedDate, {
-        x: Number(box.date.x),
-        y: Number(box.date.y),
-        size: Number(box.date.size) || 10,
-        font,
-        color: ink,
-      })
-    }
-    stampedInPlace = true
+    stampedInPlace = stampColumn(pages[Number(box.page) - 1], box, {
+      text: signerLine,
+      image: sigImg,
+      date: signedDate,
+      font,
+      ink,
+    })
   }
 
   // 2) Certificate page (audit record).
