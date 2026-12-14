@@ -131,3 +131,24 @@ export const STATE_COPY = {
     message: 'We could not load this document right now. Please try again in a moment.',
   },
 }
+
+// Shown above the signing form: one signature counts for the whole organization.
+export function OneSignerNote() {
+  return (
+    <div
+      style={{
+        border: '1px solid rgba(255,255,255,0.22)',
+        borderRadius: 12,
+        padding: '13px 16px',
+        margin: '0 0 20px',
+        fontSize: 13.5,
+        lineHeight: 1.6,
+        color: 'rgba(255,255,255,0.75)',
+        background: 'rgba(255,255,255,0.04)',
+      }}
+    >
+      <b style={{ color: '#fff', fontWeight: 600 }}>One signature is needed for your organization.</b> Once someone signs,
+      the proposal is locked as accepted. If several people are reviewing it, please agree first on who will sign.
+    </div>
+  )
+}
