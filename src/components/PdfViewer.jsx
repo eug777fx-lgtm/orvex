@@ -27,14 +27,18 @@ export default function PdfViewer({ url, style }) {
         if (cancelled) return
         setPageCount(pdf.numPages)
         const width = container.clientWidth || 600
-        const dpr = Math.min(window.devicePixelRatio || 1, 2)
+        // Render sharper than the screen so text stays crisp, also when the
+        // client pinches to zoom. Capped so phones never run out of memory.
+        const dpr = Math.max(2, Math.min(window.devicePixelRatio || 1, 3))
+        const MAX_PX = 2400
 
         for (let i = 1; i <= pdf.numPages; i++) {
           if (cancelled) return
           const page = await pdf.getPage(i)
           const base = page.getViewport({ scale: 1 })
           const scale = width / base.width
-          const viewport = page.getViewport({ scale: scale * dpr })
+          const quality = Math.min(scale * dpr * 1.5, MAX_PX / base.width)
+          const viewport = page.getViewport({ scale: quality })
 
           const canvas = document.createElement('canvas')
           canvas.width = viewport.width
@@ -87,9 +91,12 @@ export default function PdfViewer({ url, style }) {
           display: state === 'ready' ? 'block' : 'none',
         }}
       />
-      {state === 'ready' && pageCount > 1 && (
-        <div style={{ marginTop: 10, textAlign: 'center', fontSize: 12, color: 'rgba(255,255,255,0.4)' }}>
-          {pageCount} pages
+      {state === 'ready' && (
+        <div style={{ marginTop: 10, textAlign: 'center', fontSize: 12.5, color: 'rgba(255,255,255,0.45)' }}>
+          {pageCount > 1 ? `${pageCount} pages · ` : ''}
+          <a href={url} target="_blank" rel="noreferrer" style={{ color: 'rgba(255,255,255,0.8)', textDecoration: 'underline' }}>
+            Open the PDF in full quality
+          </a>
         </div>
       )}
     </div>

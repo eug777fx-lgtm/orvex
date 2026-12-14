@@ -5,6 +5,35 @@ import { useEffect, useRef, useState } from 'react'
 
 const PAD_H = 160
 
+// Crop a signature canvas to its ink (plus a little margin), so the image that
+// goes into the PDF is the signature itself, not a wide empty box.
+function trimmedDataUrl(canvas, pad = 14) {
+  const ctx = canvas.getContext('2d')
+  const { width: w, height: h } = canvas
+  const data = ctx.getImageData(0, 0, w, h).data
+  let minX = w, minY = h, maxX = -1, maxY = -1
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (data[(y * w + x) * 4 + 3] > 8) {
+        if (x < minX) minX = x
+        if (x > maxX) maxX = x
+        if (y < minY) minY = y
+        if (y > maxY) maxY = y
+      }
+    }
+  }
+  if (maxX < 0) return null
+  const x0 = Math.max(0, minX - pad)
+  const y0 = Math.max(0, minY - pad)
+  const cw = Math.min(w, maxX + pad) - x0
+  const ch = Math.min(h, maxY + pad) - y0
+  const out = document.createElement('canvas')
+  out.width = cw
+  out.height = ch
+  out.getContext('2d').drawImage(canvas, x0, y0, cw, ch, 0, 0, cw, ch)
+  return out.toDataURL('image/png')
+}
+
 export default function SignaturePad({ onChange }) {
   const canvasRef = useRef(null)
   const drawing = useRef(false)
@@ -54,7 +83,7 @@ export default function SignaturePad({ onChange }) {
     }
     const up = () => {
       if (drawing.current && hasInk.current) {
-        onChange?.(canvas.toDataURL('image/png'))
+        onChange?.(trimmedDataUrl(canvas) || canvas.toDataURL('image/png'))
       }
       drawing.current = false
     }
@@ -80,14 +109,19 @@ export default function SignaturePad({ onChange }) {
       return
     }
     const c = document.createElement('canvas')
-    c.width = 700
+    const font = 'italic 64px "Snell Roundhand", "Brush Script MT", "Segoe Script", cursive'
+    const text = typed.trim().slice(0, 40)
+    const measure = c.getContext('2d')
+    measure.font = font
+    // Size the canvas to the name so long names are never cut off.
+    c.width = Math.ceil(Math.max(200, measure.measureText(text).width + 60))
     c.height = 220
     const ctx = c.getContext('2d')
     ctx.fillStyle = '#111'
-    ctx.font = 'italic 64px "Snell Roundhand", "Brush Script MT", "Segoe Script", cursive'
+    ctx.font = font
     ctx.textBaseline = 'middle'
-    ctx.fillText(typed.trim().slice(0, 40), 24, 110)
-    onChange?.(c.toDataURL('image/png'))
+    ctx.fillText(text, 24, 110)
+    onChange?.(trimmedDataUrl(c) || c.toDataURL('image/png'))
     setEmpty(false)
   }, [typed, mode, onChange])
 
