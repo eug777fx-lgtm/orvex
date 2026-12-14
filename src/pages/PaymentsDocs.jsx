@@ -542,7 +542,7 @@ function ProposalsTab({ boot, toast }) {
 }
 
 function CreateProposalModal({ clients, onClose, onCreated }) {
-  const [f, setF] = useState({ client_id: '', title: '', project_name: '', amount: '', currency: 'AWG', expires_at: '', notes: '' })
+  const [f, setF] = useState({ client_id: '', number: '', title: '', project_name: '', amount: '', currency: 'AWG', expires_at: '', notes: '' })
   const [file, setFile] = useState(null)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
@@ -594,7 +594,11 @@ function CreateProposalModal({ clients, onClose, onCreated }) {
         </div>
         <div>
           <label style={lbl}>Proposal title</label>
-          <input style={inp} placeholder="Website Development Proposal — ABC Company" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} />
+          <input style={inp} placeholder="Website Development Proposal, ABC Company" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} />
+        </div>
+        <div>
+          <label style={lbl}>Proposal number (optional)</label>
+          <input style={inp} placeholder="Same as on your PDF, e.g. LTH-P-012. Empty numbers it automatically" value={f.number} onChange={(e) => setF({ ...f, number: e.target.value })} />
         </div>
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
           <div>
@@ -873,6 +877,7 @@ function InvoiceFormModal({ prefill, clients, onClose, onDone }) {
   const [f, setF] = useState({
     client_id: prefill?.client_id || '',
     proposal_id: prefill?.proposal_id || null,
+    number: '',
     project_name: prefill?.project_name || '',
     description: prefill?.description || '',
     amount: prefill?.amount || '',
@@ -899,6 +904,7 @@ function InvoiceFormModal({ prefill, clients, onClose, onDone }) {
       const r = await docsApi('docs_invoice_create', {
         client_id: f.client_id,
         proposal_id: f.proposal_id,
+        number: f.number,
         project_name: f.project_name,
         description: f.description,
         amount: Number(f.amount) || 0,
@@ -935,6 +941,10 @@ function InvoiceFormModal({ prefill, clients, onClose, onDone }) {
               </option>
             ))}
           </select>
+        </div>
+        <div>
+          <label style={lbl}>Invoice number (optional)</label>
+          <input style={inp} placeholder="Same as on your PDF, e.g. LTH-INV-012. Empty numbers it automatically" value={f.number} onChange={(e) => setF({ ...f, number: e.target.value })} />
         </div>
         <div>
           <label style={lbl}>Project</label>
