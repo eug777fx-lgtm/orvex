@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react'
 import PageShell from '../components/PageShell'
+import SignaturePad from '../components/SignaturePad.jsx'
 import { COLORS } from '../theme.js'
 import { docsApi, adminFileBlobUrl, readFileAsBase64, fmtMoney, fmtDate } from '../lib/docsApi.js'
 
@@ -445,10 +446,14 @@ function ProposalsTab({ boot, toast }) {
   const [statusFilter, setStatusFilter] = useState('')
   const [creating, setCreating] = useState(false)
   const [detail, setDetail] = useState(null)
+  const [packaging, setPackaging] = useState(false)
+  const [packages, setPackages] = useState(null)
 
   const load = useCallback(async () => {
     const r = await docsApi('docs_proposals_list')
     if (r.success) setList(r.proposals)
+    const pk = await docsApi('docs_packages_list')
+    if (pk.success) setPackages(pk.packages)
   }, [])
   useEffect(() => {
     load()
@@ -478,10 +483,43 @@ function ProposalsTab({ boot, toast }) {
             </option>
           ))}
         </select>
-        <button style={{ ...btn(true), marginLeft: 'auto' }} onClick={() => setCreating(true)}>
+        <button style={{ ...btn(false), marginLeft: 'auto' }} onClick={() => setPackaging(true)}>
+          <Link2 size={14} /> One link for several proposals
+        </button>
+        <button style={btn(true)} onClick={() => setCreating(true)}>
           <Plus size={14} /> New Proposal
         </button>
       </div>
+
+      {packages && packages.length > 0 && (
+        <div style={{ ...card, display: 'grid', gap: 10 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, color: '#fff' }}>Combined links</div>
+          {packages.map((pk) => (
+            <div key={pk.id} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10, fontSize: 13, color: COLORS.TEXT_SECONDARY }}>
+              <span style={{ flex: 1, minWidth: 200 }}>
+                <b style={{ color: '#fff', fontWeight: 600 }}>{pk.title}</b> · {pk.company_name || 'No client'} · {(pk.proposal_ids || []).length}{' '}
+                proposals{pk.view_count ? ` · opened ${pk.view_count}x` : ''}
+              </span>
+              <button
+                style={btn(false)}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(pk.url)
+                    toast.show('Link copied')
+                  } catch {
+                    window.prompt('Copy this link', pk.url)
+                  }
+                }}
+              >
+                <Link2 size={13} /> Copy link
+              </button>
+              <a href={pk.url} target="_blank" rel="noreferrer" style={{ ...btn(false), textDecoration: 'none' }}>
+                <Eye size={13} /> Open
+              </a>
+            </div>
+          ))}
+        </div>
+      )}
 
       {!list ? (
         <div style={{ color: COLORS.TEXT_TERTIARY, fontSize: 14 }}>Loading…</div>
@@ -529,6 +567,20 @@ function ProposalsTab({ boot, toast }) {
           }}
         />
       )}
+      {packaging && (
+        <PackageModal
+          proposals={list || []}
+          onClose={() => setPackaging(false)}
+          onCreated={(url) => {
+            setPackaging(false)
+            load()
+            navigator.clipboard?.writeText(url).then(
+              () => toast.show('Combined link created and copied'),
+              () => toast.show('Combined link created'),
+            )
+          }}
+        />
+      )}
       {detail && (
         <ProposalDetailModal
           proposal={(list || []).find((x) => x.id === detail.id) || detail}
@@ -538,6 +590,91 @@ function ProposalsTab({ boot, toast }) {
         />
       )}
     </div>
+  )
+}
+
+// Pick several proposals for the same client and get one link for all of them.
+function PackageModal({ proposals, onClose, onCreated }) {
+  const usable = proposals.filter((p) => p.client_id && p.has_original && !['cancelled'].includes(p.status))
+  const byClient = {}
+  for (const p of usable) (byClient[p.client_id] ||= { name: p.company_name || 'Client', items: [] }).items.push(p)
+  const clientIds = Object.keys(byClient).filter((id) => byClient[id].items.length > 1)
+  const [clientId, setClientId] = useState(clientIds[0] || '')
+  const [picked, setPicked] = useState({})
+  const [title, setTitle] = useState('')
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const items = byClient[clientId]?.items || []
+
+  useEffect(() => {
+    const next = {}
+    for (const p of byClient[clientId]?.items || []) next[p.id] = true
+    setPicked(next)
+    setTitle('')
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clientId])
+
+  async function create() {
+    const ids = items.filter((p) => picked[p.id]).map((p) => p.id)
+    if (ids.length < 2) return setErr('Pick at least two proposals')
+    setBusy(true)
+    setErr('')
+    const r = await docsApi('docs_package_create', { proposal_ids: ids, title: title.trim() || undefined })
+    setBusy(false)
+    if (r.success) onCreated(r.url)
+    else setErr(r.error || 'Could not create the link')
+  }
+
+  return (
+    <Modal title="One link for several proposals" onClose={onClose}>
+      {clientIds.length === 0 ? (
+        <div style={{ fontSize: 13.5, color: COLORS.TEXT_TERTIARY, lineHeight: 1.6 }}>
+          You need at least two proposals with a PDF for the same client.
+        </div>
+      ) : (
+        <div style={{ display: 'grid', gap: 14 }}>
+          <div>
+            <label style={lbl}>Client</label>
+            <select style={inp} value={clientId} onChange={(e) => setClientId(e.target.value)}>
+              {clientIds.map((id) => (
+                <option key={id} value={id}>
+                  {byClient[id].name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div style={{ display: 'grid', gap: 8 }}>
+            <label style={lbl}>Proposals in this link</label>
+            {items.map((p) => (
+              <label key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13.5, color: COLORS.TEXT_SECONDARY, cursor: 'pointer' }}>
+                <input type="checkbox" checked={!!picked[p.id]} onChange={(e) => setPicked({ ...picked, [p.id]: e.target.checked })} />
+                <span>
+                  <span style={{ fontFamily: 'monospace', color: COLORS.TEXT_TERTIARY }}>{p.number}</span> {p.title} ·{' '}
+                  {fmtMoney(p.amount, p.currency)}
+                </span>
+              </label>
+            ))}
+          </div>
+          <div>
+            <label style={lbl}>Title the client sees (optional)</label>
+            <input
+              style={inp}
+              placeholder={`Proposals for ${byClient[clientId]?.name || 'the client'}`}
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+            />
+          </div>
+          <div style={{ fontSize: 12.5, color: COLORS.TEXT_TERTIARY, lineHeight: 1.6 }}>
+            The client reads each proposal, ticks the ones they approve and signs once. You get an email for every proposal
+            they sign.
+          </div>
+          {err && <div style={{ color: '#ff6b6b', fontSize: 13 }}>{err}</div>}
+          <button style={{ ...btn(true), justifyContent: 'center' }} disabled={busy} onClick={create}>
+            {busy ? 'Creating…' : 'Create link'}
+          </button>
+        </div>
+      )}
+    </Modal>
   )
 }
 
@@ -1314,6 +1451,66 @@ function PaymentsTab({ toast }) {
 // Settings
 // ---------------------------------------------------------------------------
 
+// Your own signature: drawn once here, then stamped on the Lithos Labs side of every proposal.
+function SignatureCard({ initial, toast, reload }) {
+  const [name, setName] = useState(initial?.name || 'Eugene A. Muyden')
+  const [title, setTitle] = useState(initial?.title || 'Founder')
+  const [saved, setSaved] = useState(initial?.image || null)
+  const [drawn, setDrawn] = useState(null)
+  const [redraw, setRedraw] = useState(!initial?.image)
+  const [busy, setBusy] = useState(false)
+  const onDraw = useCallback((img) => setDrawn(img), [])
+
+  async function saveSignature() {
+    const image = redraw ? drawn : saved
+    if (!image) return toast.show('Draw your signature first', true)
+    setBusy(true)
+    const r = await docsApi('docs_settings_save', { signature: { image, name: name.trim(), title: title.trim() } })
+    setBusy(false)
+    if (r.success) {
+      setSaved(image)
+      setRedraw(false)
+      toast.show('Your signature is saved')
+      reload()
+    } else toast.show(r.error || 'Failed to save', true)
+  }
+
+  return (
+    <div style={{ ...card, display: 'grid', gap: 12 }}>
+      <div style={{ fontSize: 14, fontWeight: 700, color: '#fff' }}>Your signature</div>
+      <div style={{ fontSize: 12.5, color: COLORS.TEXT_TERTIARY, lineHeight: 1.6 }}>
+        Draw it once with your finger or mouse. It goes on the Lithos Labs side of your proposals, next to the client's
+        signature.
+      </div>
+      {redraw ? (
+        <SignaturePad onChange={onDraw} />
+      ) : (
+        <div style={{ background: '#fff', borderRadius: 12, padding: 16, display: 'flex', justifyContent: 'center' }}>
+          <img src={saved} alt="Your signature" style={{ maxHeight: 90, maxWidth: '100%' }} />
+        </div>
+      )}
+      <div>
+        <label style={lbl}>Name under the signature</label>
+        <input style={inp} value={name} onChange={(e) => setName(e.target.value)} />
+      </div>
+      <div>
+        <label style={lbl}>Title</label>
+        <input style={inp} value={title} onChange={(e) => setTitle(e.target.value)} />
+      </div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <button style={btn(true)} disabled={busy} onClick={saveSignature}>
+          {busy ? 'Saving…' : 'Save signature'}
+        </button>
+        {!redraw && (
+          <button style={btn(false)} onClick={() => setRedraw(true)}>
+            Draw again
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+
 function SettingsTab({ boot, reload, toast }) {
   const [s, setS] = useState(boot.settings)
   const [busy, setBusy] = useState(false)
@@ -1421,6 +1618,8 @@ function SettingsTab({ boot, reload, toast }) {
           ))}
         </div>
       </div>
+
+      <SignatureCard initial={boot.settings?.signature} toast={toast} reload={reload} />
 
       <div style={{ gridColumn: '1 / -1' }}>
         <button style={{ ...btn(true), padding: '13px 30px' }} disabled={busy} onClick={save}>
