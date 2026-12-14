@@ -29,6 +29,9 @@ export default function ClientProposal() {
       }
       setData(r)
       setState('ok')
+      // Pre-fill the organization so the client only types their name and email.
+      const company = r.doc?.client?.company_name
+      if (company) setForm((f) => (f.company ? f : { ...f, company }))
     } catch {
       setState('error')
     }
@@ -80,11 +83,11 @@ export default function ClientProposal() {
         setJustSigned(true)
         setConfirming(false)
       } else {
-        setError(r.error || 'Something went wrong — please try again.')
+        setError(r.error || 'Something went wrong. Please try again.')
         setConfirming(false)
       }
     } catch {
-      setError('Something went wrong — please try again.')
+      setError('Something went wrong. Please check your connection and try again.')
       setConfirming(false)
     }
     setSubmitting(false)
@@ -158,14 +161,14 @@ export default function ClientProposal() {
               <div style={{ fontSize: 13.5, color: 'rgba(255,255,255,0.55)', marginTop: 3 }}>
                 {data.signature
                   ? `Signed by ${data.signature.signer_name} on ${fmtDate(data.signature.signed_at)}`
-                  : 'Thank you — Lithos Labs has been notified.'}
+                  : 'Thank you. Lithos Labs has received your signature.'}
               </div>
             </div>
           </div>
         )}
         {expired && (
           <div style={{ ...S.card, marginBottom: 24, color: 'rgba(255,255,255,0.7)', fontSize: 14 }}>
-            This proposal's validity window has passed. You can still read it below — contact Lithos Labs for an
+            This proposal's validity window has passed. You can still read it below. Contact Lithos Labs for an
             updated version.
           </div>
         )}
@@ -264,7 +267,7 @@ export default function ClientProposal() {
         )}
 
         <div style={{ marginTop: 40, textAlign: 'center', fontSize: 12.5, color: 'rgba(255,255,255,0.35)' }}>
-          Lithos Labs · Aruba · This is a secure document page — the link is unique to you.
+          Lithos Labs · Aruba · This is a secure document page. The link is unique to you.
         </div>
       </div>
     </div>
