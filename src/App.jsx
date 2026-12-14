@@ -22,6 +22,7 @@ import PublicDemo from './pages/PublicDemo'
 // Public client-facing document pages (lazy: keeps pdf.js out of the CRM bundle)
 const ClientProposal = lazy(() => import('./pages/ClientProposal'))
 const ClientInvoice = lazy(() => import('./pages/ClientInvoice'))
+const ClientPackage = lazy(() => import('./pages/ClientPackage'))
 import AppLogin from './components/AppLogin'
 import { AuthContext } from './lib/auth'
 
@@ -239,6 +240,7 @@ export default function App() {
         <Routes>
           <Route path="/client/proposal/:token" element={<ClientProposal />} />
           <Route path="/client/invoice/:token" element={<ClientInvoice />} />
+          <Route path="/client/package/:token" element={<ClientPackage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Suspense>
