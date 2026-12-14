@@ -23,6 +23,7 @@
 
 import crypto from 'node:crypto'
 import { b64url, issueAuthToken, verifyAuthToken } from './_auth.js'
+import { generateSignedPdf } from './_signed-pdf.js'
 
 export { issueAuthToken }
 
@@ -142,6 +143,7 @@ async function createSchema(sql) {
       updated_at TIMESTAMPTZ DEFAULT now()
     )`)
   await ddl(sql, `CREATE INDEX IF NOT EXISTS proposals_client_idx ON proposals(client_id)`)
+  await ddl(sql, `ALTER TABLE proposals ADD COLUMN IF NOT EXISTS sign_box JSONB`)
   await ddl(sql, `
     CREATE TABLE IF NOT EXISTS invoices (
       id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -421,83 +423,8 @@ async function storeFile(sql, { parentType, parentId, kind, filename, buf, conte
 // Signed-PDF generation (append a signature certificate page; original kept)
 // ---------------------------------------------------------------------------
 
-async function generateSignedPdf({ originalBytes, proposal, client, signature }) {
-  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib')
-  const pdf = await PDFDocument.load(originalBytes, { ignoreEncryption: true })
-  const font = await pdf.embedFont(StandardFonts.Helvetica)
-  const fontBold = await pdf.embedFont(StandardFonts.HelveticaBold)
-
-  const page = pdf.addPage([612, 792]) // US Letter
-  const { width, height } = page.getSize()
-  const ink = rgb(0.05, 0.05, 0.05)
-  const gray = rgb(0.4, 0.4, 0.4)
-  let y = height - 64
-
-  const text = (str, x, opts = {}) => {
-    page.drawText(String(str ?? ''), {
-      x,
-      y,
-      size: opts.size || 10,
-      font: opts.bold ? fontBold : font,
-      color: opts.color || ink,
-      maxWidth: opts.maxWidth || width - x - 56,
-      lineHeight: (opts.size || 10) * 1.4,
-    })
-  }
-
-  text('LITHOS LABS', 56, { size: 13, bold: true })
-  y -= 26
-  text('Signature Certificate', 56, { size: 20, bold: true })
-  y -= 16
-  page.drawLine({ start: { x: 56, y }, end: { x: width - 56, y }, thickness: 1, color: gray })
-  y -= 26
-
-  const row = (label, value) => {
-    text(label.toUpperCase(), 56, { size: 8, color: gray })
-    y -= 13
-    text(value || '—', 56, { size: 11 })
-    y -= 22
-  }
-
-  row('Document', `${proposal.number} — ${proposal.title}`)
-  row('Prepared for', client?.company_name || '')
-  row('Signed by', `${signature.signer_name}${signature.signer_company ? ` (${signature.signer_company})` : ''}`)
-  row('Signer email', signature.signer_email)
-  row('Signed at (UTC)', new Date(signature.signed_at || Date.now()).toISOString())
-
-  // Signature image
-  text('SIGNATURE', 56, { size: 8, color: gray })
-  y -= 8
-  try {
-    const imgData = String(signature.signature_image || '')
-    const m = imgData.match(/^data:image\/(png|jpeg|jpg);base64,(.*)$/)
-    if (m) {
-      const imgBytes = Buffer.from(m[2], 'base64')
-      const img = m[1] === 'png' ? await pdf.embedPng(imgBytes) : await pdf.embedJpg(imgBytes)
-      const dims = img.scaleToFit(260, 90)
-      y -= dims.height
-      page.drawImage(img, { x: 56, y, width: dims.width, height: dims.height })
-      y -= 8
-      page.drawLine({ start: { x: 56, y }, end: { x: 336, y }, thickness: 0.8, color: ink })
-      y -= 26
-    }
-  } catch (e) {
-    console.error('embed signature image failed:', e.message)
-    y -= 30
-  }
-
-  row('Original document SHA-256', signature.doc_sha256 || '')
-  if (signature.ip) row('Signer IP', signature.ip)
-
-  y -= 4
-  text(
-    'The signer confirmed: "By clicking Sign Proposal, you confirm that you are signing this proposal electronically and agree to the terms outlined in this document." This certificate page was appended automatically by the Lithos Labs document system; the preceding pages are the original document, unmodified.',
-    56,
-    { size: 8.5, color: gray },
-  )
-
-  return Buffer.from(await pdf.save())
-}
+// generateSignedPdf lives in ./_signed-pdf.js (stamps the client's signature
+// into the proposal's acceptance box when one is set, plus a certificate page).
 
 // ---------------------------------------------------------------------------
 // Token resolution for client-facing actions
@@ -1204,6 +1131,7 @@ export async function docsHandler(req, res) {
               expires_at = COALESCE($6, expires_at),
               notes = COALESCE($7, notes),
               status = CASE WHEN $8::text IS NOT NULL AND status NOT IN ('signed') THEN $8 ELSE status END,
+              sign_box = CASE WHEN $9::boolean AND status <> 'signed' THEN $10::jsonb ELSE sign_box END,
               updated_at = now()
             WHERE id = $1 RETURNING *`,
           [
@@ -1215,6 +1143,9 @@ export async function docsHandler(req, res) {
             expires_at || null,
             notes || null,
             status && allowed.includes(status) ? status : null,
+            // sign_box: where the client's name, signature and date go on the proposal (null clears it)
+            Object.prototype.hasOwnProperty.call(body, 'sign_box'),
+            body.sign_box ? JSON.stringify(body.sign_box) : null,
           ],
         ),
       )
