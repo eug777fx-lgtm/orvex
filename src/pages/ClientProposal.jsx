@@ -6,7 +6,7 @@ import { useParams } from 'react-router-dom'
 import { docsApi, clientFileUrl, fmtMoney, fmtDate } from '../lib/docsApi.js'
 import PdfViewer from '../components/PdfViewer.jsx'
 import SignaturePad from '../components/SignaturePad.jsx'
-import { shellStyles as S, ClientHeader, ClientStateScreen, STATE_COPY } from '../components/ClientDocShell.jsx'
+import { shellStyles as S, ClientHeader, ClientStateScreen, STATE_COPY, OneSignerNote } from '../components/ClientDocShell.jsx'
 
 export default function ClientProposal() {
   const { token } = useParams()
@@ -189,6 +189,7 @@ export default function ClientProposal() {
             <p style={{ fontSize: 13.5, color: 'rgba(255,255,255,0.55)', lineHeight: 1.6, margin: '0 0 22px' }}>
               By signing below, I acknowledge that I have reviewed and agree to the terms outlined in this proposal.
             </p>
+            <OneSignerNote />
 
             <div style={{ display: 'grid', gap: 16 }}>
               <div>

@@ -7,7 +7,7 @@ import { useParams } from 'react-router-dom'
 import { docsApi, clientFileUrl, fmtMoney, fmtDate } from '../lib/docsApi.js'
 import PdfViewer from '../components/PdfViewer.jsx'
 import SignaturePad from '../components/SignaturePad.jsx'
-import { shellStyles as S, ClientHeader, ClientStateScreen, STATE_COPY } from '../components/ClientDocShell.jsx'
+import { shellStyles as S, ClientHeader, ClientStateScreen, STATE_COPY, OneSignerNote } from '../components/ClientDocShell.jsx'
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 
@@ -186,6 +186,7 @@ export default function ClientPackage() {
             <p style={{ fontSize: 13.5, color: 'rgba(255,255,255,0.55)', lineHeight: 1.6, margin: '0 0 18px' }}>
               Choose what you approve. Your signature is added to each proposal you choose.
             </p>
+            <OneSignerNote />
 
             <div style={{ display: 'grid', gap: 10, marginBottom: 18 }}>
               {open.map((p) => (
