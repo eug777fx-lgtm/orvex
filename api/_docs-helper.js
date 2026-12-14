@@ -1165,7 +1165,12 @@ export async function docsHandler(req, res) {
     if (action === 'docs_proposal_create') {
       const { client_id, title, project_name, amount, currency, expires_at, notes } = body
       if (!client_id || !title) return res.status(400).json({ success: false, error: 'client_id and title required' })
-      const number = await nextNumber(sql, 'proposal')
+      // Optional own number (e.g. LTH-P-009) so the CRM matches the PDF; otherwise auto-numbered.
+      const ownNumber = String(body.number || '').trim().slice(0, 40)
+      if (ownNumber && first(await sql.query(`SELECT 1 FROM proposals WHERE number=$1`, [ownNumber]))) {
+        return res.status(400).json({ success: false, error: `Number ${ownNumber} is already used` })
+      }
+      const number = ownNumber || (await nextNumber(sql, 'proposal'))
       const p = first(
         await sql.query(
           `INSERT INTO proposals (client_id, number, title, project_name, amount, currency, expires_at, notes)
@@ -1405,7 +1410,11 @@ export async function docsHandler(req, res) {
     if (action === 'docs_invoice_create') {
       const { client_id, proposal_id, project_name, description, amount, currency, tax, due_date, payment_method } = body
       if (!client_id) return res.status(400).json({ success: false, error: 'client_id required' })
-      const number = await nextNumber(sql, 'invoice')
+      const ownNumber = String(body.number || '').trim().slice(0, 40)
+      if (ownNumber && first(await sql.query(`SELECT 1 FROM invoices WHERE number=$1`, [ownNumber]))) {
+        return res.status(400).json({ success: false, error: `Number ${ownNumber} is already used` })
+      }
+      const number = ownNumber || (await nextNumber(sql, 'invoice'))
       const inv = first(
         await sql.query(
           `INSERT INTO invoices (client_id, proposal_id, number, project_name, description, amount, currency, tax, due_date, payment_method)
